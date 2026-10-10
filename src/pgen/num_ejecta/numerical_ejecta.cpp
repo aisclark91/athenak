@@ -75,13 +75,21 @@ namespace {
   Real delta_mdot_ej;
   Real d_ism_ej;
 
+  // Atmosphere:
+  Real atm_rho0;
+  Real atm_n;
+  Real atm_thr;
+  Real atm_pres;
+  bool atm_reset;
+
   //Functors:
   void SetADMVariablesToFLRW(MeshBlockPack *pmbp);
   void SetNumericalEjecta(Mesh* pm, const Real bdt);
   void SetCentralEngine(Mesh* pm, const Real bdt);
   void SetPulsarWind(Mesh* pm, const Real bdt);
   void SetUserSources(Mesh* pm, const Real bdt);
-  void RefinementCondition(MeshBlockPack* pmbp); 
+  void ApplyAtmosphere(Mesh* pm, const Real bdt);
+  void RefinementCondition(MeshBlockPack* pmbp);
 }
 
 
@@ -221,8 +229,19 @@ Real TransitionEpsilon(const Real &epsilon_tol, const Real &r0, const Real &rad)
   Real dist = rad - r0;
   Real eps_inv = 1.0/epsilon_tol;
   Real s = fmin(fmax(dist*eps_inv, -1.0), 1.0);
-  var =  0.5*(1.0 - s - M_1_PI*sin(M_PI*s)); 
+  var =  0.5*(1.0 - s - M_1_PI*sin(M_PI*s));
   return var;
+}
+
+
+KOKKOS_INLINE_FUNCTION
+Real AtmDensity(const Real &rad, const Real &r0, const Real &rho0, const Real &n,
+                const Real &rho_far) {
+  // Power-law atmosphere rho0*(r0/r)^n, clamped to rho0 inside r0 and to the
+  // far-field ISM density rho_far at large radii. It keeps the ejecta/background
+  // density contrast moderate near the ejecta front (near-vacuum problem).
+  Real r = fmax(rad, r0);
+  return fmax(rho0*pow(r0/r, n), rho_far);
 }
 
 //----------------------------------------------------------------------------------------
@@ -285,6 +304,21 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   nu_temp_ej = pin->GetReal("problem", "nu_temp_ej");
   d_ism_ej   = pin->GetReal("problem", "d_ism");
 
+  // Atmosphere (disabled when atm_rho0 <= 0):
+  atm_rho0  = pin->GetOrAddReal("problem", "atm_rho0", -1.0);
+  atm_n     = pin->GetOrAddReal("problem", "atm_n", 3.0);
+  atm_thr   = pin->GetOrAddReal("problem", "atm_thr", 1.0);
+  atm_reset = pin->GetOrAddBoolean("problem", "atm_reset", true) && (atm_rho0 > 0.0);
+  {
+    // Atmosphere pressure from the ISM temperature, as in the initial conditions.
+    const Real cm_to_km = 1.0e-5;
+    const Real c_cgs = units::Units::speed_of_light_cgs;
+    const Real g_cm3_to_g_km3 = 1.0/(cm_to_km*cm_to_km*cm_to_km);
+    const Real dyne_to_g_km3 = 1/SQR(c_cgs)*g_cm3_to_g_km3;
+    Real t_ism = pin->GetReal("problem", "temp_ism");
+    atm_pres = units::Units::rad_constant_cgs*pow(t_ism, 4)/3.0*dyne_to_g_km3;
+  }
+
   {
     // Reading:
     std::string filename = pin->GetString("problem", "file_path");
@@ -342,6 +376,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     const Real r0 = r0_ejecta;
     const Real epsilon_tol = epsilon_tol_ej;
     const Real mask_tol = mask_tol_ej;
+    const Real rho0_atm = atm_rho0;
+    const Real n_atm = atm_n;
     auto& w0_ = pmbp->pmhd->w0;
 
     par_for("pgen_blast1",DevExeSpace(),0,(pmbp->nmb_thispack-1),ks,ke,js,je,is,ie,
@@ -396,7 +432,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                               (mu*units::Units::atomic_mass_unit_cgs);
       const Real dyne_to_g_km3 = 1/SQR(c_cgs)*g_cm3_to_g_km3;
 
-      if (power_law) {
+      if (rho0_atm > 0.0) {
+        den = AtmDensity(rad, r0, rho0_atm, n_atm, d_ism);
+      } else if (power_law) {
         Real log_k1  = log(d_ism) + n_ism*log(r0);
         Real log_rho = log_k1 - n_ism*log(rad);
         den = exp(log_rho);
@@ -1065,7 +1103,80 @@ namespace {
       }
     }
 
+    if (atm_reset) {
+      ApplyAtmosphere(pm, bdt);
+    }
+
     return;
+  }
+
+  void ApplyAtmosphere(Mesh* pm, const Real bdt) {
+    // Reset cells whose density has dropped below atm_thr times the atmosphere
+    // density to the atmosphere state at rest. Called after the RK update and the
+    // injection, before C2P. Conserved variables are written in flat space, as in
+    // SetNumericalEjecta (the metric is Minkowski while injection is active).
+    MeshBlockPack *pmbp = pm->pmb_pack;
+    if (pmbp->pmhd == nullptr) return;
+
+    auto &indcs = pmbp->pmesh->mb_indcs;
+    int is = indcs.is, js = indcs.js, ks = indcs.ks;
+    int ie = indcs.ie, je = indcs.je, ke = indcs.ke;
+    int nmb = pmbp->nmb_thispack;
+    auto &size = pmbp->pmb->mb_size;
+
+    EOS_Data &eos = pmbp->pmhd->peos->eos_data;
+    const Real gamma = eos.gamma;
+    DvceArray5D<Real> &u0 = pmbp->pmhd->u0;
+    DvceArray5D<Real> &w0 = pmbp->pmhd->w0;
+
+    const Real r0 = r0_ejecta;
+    const Real epsilon_tol = epsilon_tol_ej;
+    const Real mask_tol = mask_tol_ej;
+    const Real rho0 = atm_rho0;
+    const Real n = atm_n;
+    const Real thr = atm_thr;
+    const Real pres = atm_pres;
+    const Real d_ism = d_ism_ej;
+
+    par_for("atmosphere", DevExeSpace(), 0, nmb-1, ks, ke, js, je, is, ie,
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+      Real &x1min = size.d_view(m).x1min;
+      Real &x1max = size.d_view(m).x1max;
+      Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
+
+      Real &x2min = size.d_view(m).x2min;
+      Real &x2max = size.d_view(m).x2max;
+      Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
+
+      Real &x3min = size.d_view(m).x3min;
+      Real &x3max = size.d_view(m).x3max;
+      Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
+
+      Real dx1 = size.d_view(m).dx1;
+      Real dx2 = size.d_view(m).dx2;
+      Real dx3 = size.d_view(m).dx3;
+      Real dl = Kokkos::min(dx1, Kokkos::min(dx2, dx3));
+
+      Real rad = sqrt(SQR(x1v) + SQR(x2v) + SQR(x3v));
+
+      // Leave the injection band to the injection routines.
+      if (TransitionEpsilon(epsilon_tol*dl, r0, rad) > mask_tol) return;
+
+      Real den = AtmDensity(rad, r0, rho0, n, d_ism);
+      // Test the rest-mass density rho = D/W rather than D = rho*W, so fast tenuous
+      // gas cannot pass the threshold. W is taken from the primitives of the previous
+      // stage (w0 stores u^i = W*v^i), since u0 has already been updated.
+      Real w = sqrt(1.0 + SQR(w0(m,IVX,k,j,i)) + SQR(w0(m,IVY,k,j,i))
+                           + SQR(w0(m,IVZ,k,j,i)));
+      // Negated comparison so NaN densities are also reset.
+      if (u0(m,IDN,k,j,i)/w >= thr*den) return;
+
+      u0(m,IDN,k,j,i) = den;
+      u0(m,IM1,k,j,i) = 0.0;
+      u0(m,IM2,k,j,i) = 0.0;
+      u0(m,IM3,k,j,i) = 0.0;
+      u0(m,IEN,k,j,i) = pres/(gamma - 1.0);
+    });
   }
 
   void RefinementCondition(MeshBlockPack* pmbp) {
