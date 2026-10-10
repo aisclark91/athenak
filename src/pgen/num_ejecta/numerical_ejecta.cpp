@@ -287,7 +287,6 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   {
     // Reading:
-
     std::string filename = pin->GetString("problem", "file_path");
     NumericalEjectaData model(filename);
     numerical_data = model.ComputeBlocks();
@@ -339,54 +338,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     if (pmbp->pcoord->is_dynamical_relativistic) {
       gm1 = 1.0; // DynGRMHD uses pressure, not energy.
     }
-    // We will consider: c=1, [M] = g, [L]=km.
+    
     const Real r0 = r0_ejecta;
     const Real epsilon_tol = epsilon_tol_ej;
-    const std::vector<Block> h_ejecta = numerical_data;
-    const Real nu_mdot = nu_mdot_ej;
-    const Real nu_vel = nu_vel_ej;
-    const Real nu_temp = nu_temp_ej;
-    const Real delta_mdot = delta_mdot_ej;
     const Real mask_tol = mask_tol_ej;
-    const int kNTheta = kNTheta_ej;
-    const int kNTime = kNTime_ej;
-    // We define the primitive variables:
     auto& w0_ = pmbp->pmhd->w0;
-
-    DualArray1D<Real> theta_ej("theta_arr", kNTheta);
-    DualArray2D<Real> time_ej("time_arr", kNTheta, kNTime);
-    DualArray2D<Real> vinfty_ej("velocity_arr", kNTheta, kNTime);
-    DualArray2D<Real> mdot_ej("mdot_arr", kNTheta, kNTime);
-    DualArray2D<Real> temp_ej("temperature_arr", kNTheta, kNTime);
-
-
-    for (int i = 0; i < kNTheta; i++) {
-      theta_ej.h_view(i) = h_ejecta[i].th;
-    }
-
-    for (int i = 0; i < kNTheta; i++) {
-      for (int j = 0; j < kNTime; j++) {
-        time_ej.h_view(i,j)   = h_ejecta[i].time[j];
-        vinfty_ej.h_view(i,j) = h_ejecta[i].v_infty[j];
-        mdot_ej.h_view(i,j)   = h_ejecta[i].mdot[j];
-        temp_ej.h_view(i,j)   = h_ejecta[i].temperature[j];
-      }
-    }
-
-    theta_ej.template modify<HostMemSpace>();
-    theta_ej.template sync<DevExeSpace>();
-
-    time_ej.template modify<HostMemSpace>();
-    time_ej.template sync<DevExeSpace>();
-
-    vinfty_ej.template modify<HostMemSpace>();
-    vinfty_ej.template sync<DevExeSpace>();
-
-    mdot_ej.template modify<HostMemSpace>();
-    mdot_ej.template sync<DevExeSpace>();
-
-    temp_ej.template modify<HostMemSpace>();
-    temp_ej.template sync<DevExeSpace>();
 
     par_for("pgen_blast1",DevExeSpace(),0,(pmbp->nmb_thispack-1),ks,ke,js,je,is,ie,
     KOKKOS_LAMBDA(int m,int k,int j,int i) {
@@ -626,8 +582,8 @@ namespace {
 
     MeshBlockPack *pmbp = pm->pmb_pack;
     const Real t_code = pmbp->pmesh->time;
-    //Real tau = pmbp->pmesh->dt;
-    Real tau = beta_dt/10.0;
+    Real tau = pmbp->pmesh->dt;
+    //Real tau = beta_dt/10.0;
 
     auto &indcs = pmbp->pmesh->mb_indcs;
     int is = indcs.is;
@@ -659,7 +615,7 @@ namespace {
 
       DualArray1D<Real> theta_tm("theta_arr", kNTheta);
       DualArray2D<Real> time_tm("time_arr", kNTheta, kNTime);
-      DualArray2D<Real> vinfty_tm("velocity_arr", kNTheta, kNTime);
+      DualArray2D<Real> vel_tm("velocity_arr", kNTheta, kNTime);
       DualArray2D<Real> mdot_tm("mdot_arr", kNTheta, kNTime);
       DualArray2D<Real> temp_tm("temperature_arr", kNTheta, kNTime);
 
@@ -670,7 +626,7 @@ namespace {
       for (int i = 0; i < kNTheta; i++) {
         for (int j = 0; j < kNTime; j++) {
           time_tm.h_view(i,j)   = h_ejecta[i].time[j];
-          vinfty_tm.h_view(i,j) = h_ejecta[i].v_infty[j];
+          vel_tm.h_view(i,j)    = h_ejecta[i].vel[j];
           mdot_tm.h_view(i,j)   = h_ejecta[i].mdot[j];
           temp_tm.h_view(i,j)   = h_ejecta[i].temperature[j];
         }
@@ -682,8 +638,8 @@ namespace {
       time_tm.template modify<HostMemSpace>();
       time_tm.template sync<DevExeSpace>();
 
-      vinfty_tm.template modify<HostMemSpace>();
-      vinfty_tm.template sync<DevExeSpace>();
+      vel_tm.template modify<HostMemSpace>();
+      vel_tm.template sync<DevExeSpace>();
 
       mdot_tm.template modify<HostMemSpace>();
       mdot_tm.template sync<DevExeSpace>();
@@ -741,7 +697,13 @@ namespace {
             mdot *= (1.0 + delta_mdot*x2v/r_cil);
           }
 
-          Real veloc = Interpolate2D(theta_tm, time_tm, vinfty_tm, nu_vel, th, t_cgs);
+          Real veloc = Interpolate2D(theta_tm, time_tm, vel_tm, nu_vel, th, t_cgs);
+
+          // Skip cells with no outflow in the data (the first time sample is mdot=v=0 in
+          // the equatorial bins): den = mdot/v would be 0/0 or x/0. Written with negated
+          // comparisons so NaN also returns.
+          if (!(mdot > 0.0) || !(veloc > 0.0) || !(veloc < c_cgs)) return;
+
           Real w = 1.0/sqrt(1.0 - SQR(veloc/c_cgs));
           Real den = mdot/(4*M_PI*SQR(rad*km_to_cm)*w*veloc);
           Real temp = Interpolate2D(theta_tm, time_tm, temp_tm, nu_temp, th, t_cgs);
@@ -756,8 +718,8 @@ namespace {
           veloc *= cm_s_1;
           pres *= dyne_to_g_km3;
 
-          // Skip cells below the ISM density (e.g. mdot=0 in the data: den=0 gives h=inf, NaN cons)
-          if (den < d_ism) return;
+          // Skip cells below the ISM density (den=0 gives h=inf, NaN cons); also catches NaN/inf
+          if (!(den >= d_ism) || !Kokkos::isfinite(den) || !Kokkos::isfinite(pres)) return;
 
           Real wvx;
           Real wvy;
@@ -790,11 +752,17 @@ namespace {
           u0_eq[3] = den*h*w*wvz;
           u0_eq[4] = den*h*w*w - pres - w*den;
 
-          u0(m,IDN,k,j,i) = u0_eq[0] + (u0_or[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM1,k,j,i) = u0_eq[1] + (u0_or[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM2,k,j,i) = u0_eq[2] + (u0_or[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM3,k,j,i) = u0_eq[3] + (u0_or[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IEN,k,j,i) = u0_eq[4] + (u0_or[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);
+          u0(m,IDN,k,j,i) += -(u0_or[0] - u0_eq[0])*beta_dt*epsilon_frac/tau;
+          u0(m,IM1,k,j,i) += -(u0_or[1] - u0_eq[1])*beta_dt*epsilon_frac/tau;
+          u0(m,IM2,k,j,i) += -(u0_or[2] - u0_eq[2])*beta_dt*epsilon_frac/tau;
+          u0(m,IM3,k,j,i) += -(u0_or[3] - u0_eq[3])*beta_dt*epsilon_frac/tau;
+          u0(m,IEN,k,j,i) += -(u0_or[4] - u0_eq[4])*beta_dt*epsilon_frac/tau;
+
+          // u0(m,IM1,k,j,i) = u0_eq[0] + (u0_or[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM1,k,j,i) = u0_eq[1] + (u0_or[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM2,k,j,i) = u0_eq[2] + (u0_or[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM3,k,j,i) = u0_eq[3] + (u0_or[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IEN,k,j,i) = u0_eq[4] + (u0_or[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);
         }
       });
     }
@@ -806,8 +774,9 @@ namespace {
       return;
     }
 
-    MeshBlockPack *pmbp = pm->pmb_pack; 
-    Real tau = beta_dt/10.0;
+    MeshBlockPack *pmbp = pm->pmb_pack;
+    Real tau = pmbp->pmesh->dt; 
+    // Real tau = beta_dt/10.0;
     const Real t_code = pmbp->pmesh->time; 
     auto &indcs = pmbp->pmesh->mb_indcs;
     int is = indcs.is;
@@ -857,7 +826,7 @@ namespace {
 
         Real band = epsilon_tol * dl;
         Real epsilon_frac = TransitionEpsilon(band, r0, rad);
-        Real theta = acos(x3v/rad);
+        Real theta = acos(Kokkos::fmin(1.0, Kokkos::fmax(-1.0, x3v/rad)));
         Real theta_min = M_PI - theta_j;
 
         if ((epsilon_frac > mask_tol) && ((theta < theta_j) || (theta > theta_min))) {
@@ -920,11 +889,17 @@ namespace {
           u0_eq[3] = den*h*w*wvz; 
           u0_eq[4] = den*h*w*w - pres  - w*den;
 
-          u0(m,IDN,k,j,i) = u0_eq[0] + (u0_orig[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM1,k,j,i) = u0_eq[1] + (u0_orig[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM2,k,j,i) = u0_eq[2] + (u0_orig[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM3,k,j,i) = u0_eq[3] + (u0_orig[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IEN,k,j,i) = u0_eq[4] + (u0_orig[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);  
+          u0(m,IDN,k,j,i) += -(u0_orig[0] - u0_eq[0])*beta_dt*epsilon_frac/tau;
+          u0(m,IM1,k,j,i) += -(u0_orig[1] - u0_eq[1])*beta_dt*epsilon_frac/tau;
+          u0(m,IM2,k,j,i) += -(u0_orig[2] - u0_eq[2])*beta_dt*epsilon_frac/tau;
+          u0(m,IM3,k,j,i) += -(u0_orig[3] - u0_eq[3])*beta_dt*epsilon_frac/tau;
+          u0(m,IEN,k,j,i) += -(u0_orig[4] - u0_eq[4])*beta_dt*epsilon_frac/tau;
+
+          // u0(m,IDN,k,j,i) = u0_eq[0] + (u0_orig[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM1,k,j,i) = u0_eq[1] + (u0_orig[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM2,k,j,i) = u0_eq[2] + (u0_orig[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM3,k,j,i) = u0_eq[3] + (u0_orig[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IEN,k,j,i) = u0_eq[4] + (u0_orig[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);  
         }
       });
     }
@@ -937,8 +912,9 @@ namespace {
       return;
     }
 
-    MeshBlockPack *pmbp = pm->pmb_pack; 
-    Real tau = beta_dt/10.0;
+    MeshBlockPack *pmbp = pm->pmb_pack;
+    Real tau = pmbp->pmesh->dt; 
+    //Real tau = beta_dt/10.0;
     const Real t_code = pmbp->pmesh->time; 
     auto &indcs = pmbp->pmesh->mb_indcs;
     int is = indcs.is;
@@ -1047,11 +1023,16 @@ namespace {
           u0_eq[3] = den*h*w_eq*wvz; 
           u0_eq[4] = den*h*w_eq*w_eq - pres  - w_eq*den;
 
-          u0(m,IDN,k,j,i) = u0_eq[0] + (u0_orig[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM1,k,j,i) = u0_eq[1] + (u0_orig[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM2,k,j,i) = u0_eq[2] + (u0_orig[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IM3,k,j,i) = u0_eq[3] + (u0_orig[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
-          u0(m,IEN,k,j,i) = u0_eq[4] + (u0_orig[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);  
+          u0(m,IDN,k,j,i) += -(u0_orig[0] - u0_eq[0])*beta_dt*epsilon_frac/tau;
+          u0(m,IM1,k,j,i) += -(u0_orig[1] - u0_eq[1])*beta_dt*epsilon_frac/tau;
+          u0(m,IM2,k,j,i) += -(u0_orig[2] - u0_eq[2])*beta_dt*epsilon_frac/tau;
+          u0(m,IM3,k,j,i) += -(u0_orig[3] - u0_eq[3])*beta_dt*epsilon_frac/tau;
+          u0(m,IEN,k,j,i) += -(u0_orig[4] - u0_eq[4])*beta_dt*epsilon_frac/tau;
+          // u0(m,IDN,k,j,i) = u0_eq[0] + (u0_orig[0] - u0_eq[0])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM1,k,j,i) = u0_eq[1] + (u0_orig[1] - u0_eq[1])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM2,k,j,i) = u0_eq[2] + (u0_orig[2] - u0_eq[2])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IM3,k,j,i) = u0_eq[3] + (u0_orig[3] - u0_eq[3])*exp(-epsilon_frac*beta_dt/tau);
+          // u0(m,IEN,k,j,i) = u0_eq[4] + (u0_orig[4] - u0_eq[4])*exp(-epsilon_frac*beta_dt/tau);  
         }
       });
     } 
@@ -1068,18 +1049,19 @@ namespace {
     } else if (set_wind) {
       t_ce_end += t_wind;
     }
-    
-    if (t >= t_start_num_ej && t < t_num) {
+
+    const bool ej_active = (t >= t_start_num_ej && t < t_num);
+    const bool ce_active = (t >= t_ce_start && t < t_ce_end);
+
+    if (ej_active) {
       SetNumericalEjecta(pm, bdt);
     }
 
-    if (t >= t_ce_start && t < t_ce_end) {
+    if (ce_active) {
       if(set_eng) {
         SetCentralEngine(pm, bdt);
       } else if (set_wind) {
         SetPulsarWind(pm, bdt);
-      } else {
-        return;
       }
     }
 
@@ -1088,8 +1070,9 @@ namespace {
 
   void RefinementCondition(MeshBlockPack* pmbp) {
     Real t = pmbp->pmesh->time;
+    const Real t0 = t_exp_max;
 
-    if (t < t_num) return;
+    if (t < t0) return;
 
     auto &refine_flag = pmbp->pmesh->pmr->refine_flag;
     auto &mblev = pmbp->pmb->mb_lev;

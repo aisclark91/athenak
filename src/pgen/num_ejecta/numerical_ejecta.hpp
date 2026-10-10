@@ -8,8 +8,8 @@
 struct Block {
   Real th;
   std::vector<Real> time;
-  std::vector<Real> v_infty;
   std::vector<Real> mdot;
+  std::vector<Real> vel;
   std::vector<Real> temperature;
 };
 
@@ -47,8 +47,12 @@ class NumericalEjectaData {
       }
 
       // Consume the rest of the n_tm line, then discard the remaining
-      // 5 column-label lines ("#theta", "#time", "#mdot", "#vinfty",
-      // "#temperature").
+      // 5 column-label lines.
+      // NOTE: This reader is written for DD2_M135135_M1_K2_SR.dat (the file used in
+      // this setup), whose blocks are ordered
+      //   theta, time, mdot [g/s], vel [cm/s], temperature [K].
+      // DD2_M180_108_45km_M1_LK_SR.dat is ordered time, vel, mdot and is NOT read
+      // correctly by this order.
       for (size_t i = 0; i < 6; i++) {
         if (!std::getline(file, dummy)) {
           std::cerr << "File ended before metadata was finished\n";
@@ -70,10 +74,18 @@ class NumericalEjectaData {
         std::getline(file, leftover);
         if (!(file >> b.th)) break;
         if (!readArray(b.time, n_tm)) break;
-        if (!readArray(b.v_infty, n_tm)) break;
         if (!readArray(b.mdot, n_tm)) break;
+        if (!readArray(b.vel, n_tm)) break;
         if (!readArray(b.temperature, n_tm)) break;
         data.push_back(std::move(b));
+      }
+
+      // A short or malformed file would otherwise lead to out-of-bounds reads of
+      // data[i] for i < n_th in the source-term setup.
+      if (data.size() != n_th) {
+        std::cerr << "Read " << data.size() << " theta blocks from " << filename
+                  << ", expected " << n_th << "\n";
+        std::exit(EXIT_FAILURE);
       }
   };
 
