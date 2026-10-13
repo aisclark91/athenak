@@ -81,6 +81,8 @@ namespace {
   Real atm_thr;
   Real atm_pres;
   bool atm_reset;
+  Real atm_wmax;
+  Real atm_cap_frac;
 
   //Functors:
   void SetADMVariablesToFLRW(MeshBlockPack *pmbp);
@@ -309,6 +311,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   atm_n     = pin->GetOrAddReal("problem", "atm_n", 3.0);
   atm_thr   = pin->GetOrAddReal("problem", "atm_thr", 1.0);
   atm_reset = pin->GetOrAddBoolean("problem", "atm_reset", true) && (atm_rho0 > 0.0);
+  // Lorentz-factor cap in near-atmosphere cells, active only before the central
+  // engine starts (t < t_ce_start). Disabled when atm_wmax <= 1.
+  atm_wmax     = pin->GetOrAddReal("problem", "atm_wmax", -1.0);
+  atm_cap_frac = pin->GetOrAddReal("problem", "atm_cap_frac", 1.0e6);
   {
     // Atmosphere pressure from the ISM temperature, as in the initial conditions.
     const Real cm_to_km = 1.0e-5;
@@ -1137,6 +1143,9 @@ namespace {
     const Real thr = atm_thr;
     const Real pres = atm_pres;
     const Real d_ism = d_ism_ej;
+    const bool cap_on = (atm_wmax > 1.0) && (pm->time < t_ce_start);
+    const Real wmax = atm_wmax;
+    const Real cap_frac = atm_cap_frac;
 
     par_for("atmosphere", DevExeSpace(), 0, nmb-1, ks, ke, js, je, is, ie,
     KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
@@ -1169,7 +1178,27 @@ namespace {
       Real w = sqrt(1.0 + SQR(w0(m,IVX,k,j,i)) + SQR(w0(m,IVY,k,j,i))
                            + SQR(w0(m,IVZ,k,j,i)));
       // Negated comparison so NaN densities are also reset.
-      if (u0(m,IDN,k,j,i)/w >= thr*den) return;
+      if (u0(m,IDN,k,j,i)/w >= thr*den) {
+        // Cap W in tenuous cells near the atmosphere (the leading tail of the ejecta).
+        // Keep D and the direction of u^i, rescale |u| so W = wmax, and take the
+        // pressure from the previous-stage primitives (w0(IEN) is p in DynGRMHD).
+        if (!cap_on || w <= wmax || u0(m,IDN,k,j,i)/w >= cap_frac*den) return;
+
+        Real fac = sqrt((SQR(wmax) - 1.0)/(SQR(w) - 1.0));
+        Real ux = fac*w0(m,IVX,k,j,i);
+        Real uy = fac*w0(m,IVY,k,j,i);
+        Real uz = fac*w0(m,IVZ,k,j,i);
+        Real d = u0(m,IDN,k,j,i);
+        Real rho = d/wmax;
+        Real p = fmax(w0(m,IEN,k,j,i), pres);
+        Real h = 1.0 + gamma/(gamma - 1.0) * p/rho;
+
+        u0(m,IM1,k,j,i) = rho*h*wmax*ux;
+        u0(m,IM2,k,j,i) = rho*h*wmax*uy;
+        u0(m,IM3,k,j,i) = rho*h*wmax*uz;
+        u0(m,IEN,k,j,i) = rho*h*wmax*wmax - p - d;
+        return;
+      }
 
       u0(m,IDN,k,j,i) = den;
       u0(m,IM1,k,j,i) = 0.0;
