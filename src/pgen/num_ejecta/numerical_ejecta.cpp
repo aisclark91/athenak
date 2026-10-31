@@ -49,6 +49,7 @@ namespace {
   bool is_expanding;
   Real epsilon_h0;
   Real t_exp_max;
+  int amr_target_level;  // physical level of the uniform mesh imposed after t_exp_max
 
   // Central Engine Variables:
   Real Lj_eng;
@@ -86,7 +87,7 @@ namespace {
 
   //Functors:
   void SetADMVariablesToFLRW(MeshBlockPack *pmbp);
-  void SetNumericalEjecta(Mesh* pm, const Real bdt);
+  void SetNumericalEjecta(Mesh* pm, const Real bdt, const bool mask_cone);
   void SetCentralEngine(Mesh* pm, const Real bdt);
   void SetPulsarWind(Mesh* pm, const Real bdt);
   void SetUserSources(Mesh* pm, const Real bdt);
@@ -340,6 +341,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
               << "No <refined_region0> block found: mesh starts at root level and "
               << "RefinementCondition only derefines" << std::endl;
   }
+
+  // After t_exp_max the mesh is (de)refined to a uniform grid at this physical level
+  amr_target_level = pin->GetOrAddInteger("problem", "amr_target_level", 0);
 
   // Set an immerse bc that recreate the ejecta.
   user_ref_func = RefinementCondition;
@@ -622,7 +626,7 @@ namespace {
     });
   }
 
-  void SetNumericalEjecta(Mesh* pm, const Real beta_dt) {
+  void SetNumericalEjecta(Mesh* pm, const Real beta_dt, const bool mask_cone) {
 
     MeshBlockPack *pmbp = pm->pmb_pack;
     const Real t_code = pmbp->pmesh->time;
@@ -656,6 +660,7 @@ namespace {
       const Real mask_tol = mask_tol_ej;
       const Real t_start = t_start_num_ej;
       const Real d_ism = d_ism_ej;
+      const Real theta_j = theta_j_eng;
 
       DualArray1D<Real> theta_tm("theta_arr", kNTheta);
       DualArray2D<Real> time_tm("time_arr", kNTheta, kNTime);
@@ -733,6 +738,9 @@ namespace {
         if (epsilon_frac > mask_tol) {
 
           Real th = acos(Kokkos::fmin(1.0, Kokkos::fmax(-1.0, x3v/rad)));
+
+          // Jet cone is handled by SetCentralEngine
+          if (mask_cone && (th < theta_j || th > M_PI - theta_j)) return;
 
           // Find rhp. veloc, and pres in cgs units
           Real mdot = Interpolate2D(theta_tm, time_tm, mdot_tm, nu_mdot, th, t_cgs);
@@ -1087,7 +1095,7 @@ namespace {
   void SetUserSources(Mesh* pm, const Real bdt) {
     const Real t = pm->time;
     Real t_ce_end = t_ce_start;
-
+    // Check in here, there is a grotesque bug
     if (set_eng) {
       t_ce_end += t_eng;
     } else if (set_wind) {
@@ -1098,7 +1106,10 @@ namespace {
     const bool ce_active = (t >= t_ce_start && t < t_ce_end);
 
     if (ej_active) {
-      SetNumericalEjecta(pm, bdt);
+      if (atm_reset & !ce_active) {
+        ApplyAtmosphere(pm, bdt);
+      }
+      SetNumericalEjecta(pm, bdt, set_eng && ce_active);
     }
 
     if (ce_active) {
@@ -1107,10 +1118,6 @@ namespace {
       } else if (set_wind) {
         SetPulsarWind(pm, bdt);
       }
-    }
-
-    if (atm_reset) {
-      ApplyAtmosphere(pm, bdt);
     }
 
     return;
@@ -1218,12 +1225,14 @@ namespace {
     auto &mblev = pmbp->pmb->mb_lev;
     int nmb = pmbp->nmb_thispack;
     int mbs = pmbp->pmesh->gids_eachrank[global_variable::my_rank];
-    const int floor_level = pmbp->pmesh->root_level;
+    const int target_level = pmbp->pmesh->root_level + amr_target_level;  // logical
 
-    par_for("DerefineToFloor", DevExeSpace(), 0, (nmb-1),
+    par_for("UniformToTarget", DevExeSpace(), 0, (nmb-1),
     KOKKOS_LAMBDA(const int m) {
-      if (mblev.d_view(m) > floor_level) {
+      if (mblev.d_view(m) > target_level) {
         refine_flag.d_view(m + mbs) = -1;
+      } else if (mblev.d_view(m) < target_level) {
+        refine_flag.d_view(m + mbs) = 1;
       }
     });
 
