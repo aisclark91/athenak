@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <iostream>
+#include <limits>
 #include <vector>
 #include <cstdlib>
 
@@ -49,7 +50,15 @@ namespace {
   bool is_expanding;
   Real epsilon_h0;
   Real t_exp_max;
-  int amr_target_level;  // physical level of the uniform mesh imposed after t_exp_max
+
+  // FLRW metric stage time. pm->time stays at t^n through all RK stages, but the metric
+  // set by the SetADM task (after the RK update and the user sources, before C2P) belongs
+  // to the state just produced, at t^n + c_s*dt. SetUserSources gets bdt = beta_s*dt in
+  // every stage, before SetADM, and maps beta_s -> c_s. For rk1/rk2/rk3 every stage ends
+  // at t^n + dt except rk3 stage 2 (beta = 1/4), which ends at t^n + dt/2.
+  bool stage_time_ok = false;   // integrator is rk1/rk2/rk3
+  int  stage_ncycle = -1;       // cycle in which stage_time was set
+  Real stage_time = 0.0;
 
   // Central Engine Variables:
   Real Lj_eng;
@@ -76,14 +85,11 @@ namespace {
   Real delta_mdot_ej;
   Real d_ism_ej;
 
-  // Atmosphere:
-  Real atm_rho0;
-  Real atm_n;
-  Real atm_thr;
-  Real atm_pres;
-  bool atm_reset;
-  Real atm_wmax;
-  Real atm_cap_frac;
+  // Initial atmosphere (code units: g/km^3 and km):
+  Real r_factor_atm; // atmosphere r_in = r_factor_atm*r0_ejecta (>= 1, off the deposition shell)
+  Real atm_rho_in;   // constant density for r <= r_in
+  Real atm_rho_out;  // density at r_in + atm_band
+  Real atm_band;     // width of the power-law transition outside r_in
 
   //Functors:
   void SetADMVariablesToFLRW(MeshBlockPack *pmbp);
@@ -91,8 +97,6 @@ namespace {
   void SetCentralEngine(Mesh* pm, const Real bdt);
   void SetPulsarWind(Mesh* pm, const Real bdt);
   void SetUserSources(Mesh* pm, const Real bdt);
-  void ApplyAtmosphere(Mesh* pm, const Real bdt);
-  void RefinementCondition(MeshBlockPack* pmbp);
 }
 
 
@@ -238,13 +242,18 @@ Real TransitionEpsilon(const Real &epsilon_tol, const Real &r0, const Real &rad)
 
 
 KOKKOS_INLINE_FUNCTION
-Real AtmDensity(const Real &rad, const Real &r0, const Real &rho0, const Real &n,
-                const Real &rho_far) {
-  // Power-law atmosphere rho0*(r0/r)^n, clamped to rho0 inside r0 and to the
-  // far-field ISM density rho_far at large radii. It keeps the ejecta/background
-  // density contrast moderate near the ejecta front (near-vacuum problem).
-  Real r = fmax(rad, r0);
-  return fmax(rho0*pow(r0/r, n), rho_far);
+Real AtmDensity(const Real rad, const Real r_in, const Real r_out, const Real rho_in,
+                const Real rho_out, const Real n_out, const Real rho_floor) {
+  // Broken power-law atmosphere, continuous at r_in and r_out:
+  //   r <= r_in          : rho_in
+  //   r_in < r <= r_out  : rho_in*(r/r_in)^(-n), n set so rho(r_out) = rho_out
+  //   r > r_out          : max(rho_out*(r/r_out)^(-n_out), rho_floor)
+  if (rad <= r_in) return rho_in;
+  if (rad <= r_out) {
+    Real n = log(rho_in/rho_out)/log(r_out/r_in);
+    return rho_in*pow(rad/r_in, -n);
+  }
+  return fmax(rho_out*pow(rad/r_out, -n_out), rho_floor);
 }
 
 //----------------------------------------------------------------------------------------
@@ -307,23 +316,25 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   nu_temp_ej = pin->GetReal("problem", "nu_temp_ej");
   d_ism_ej   = pin->GetReal("problem", "d_ism");
 
-  // Atmosphere (disabled when atm_rho0 <= 0):
-  atm_rho0  = pin->GetOrAddReal("problem", "atm_rho0", -1.0);
-  atm_n     = pin->GetOrAddReal("problem", "atm_n", 3.0);
-  atm_thr   = pin->GetOrAddReal("problem", "atm_thr", 1.0);
-  atm_reset = pin->GetOrAddBoolean("problem", "atm_reset", true) && (atm_rho0 > 0.0);
-  // Lorentz-factor cap in near-atmosphere cells, active only before the central
-  // engine starts (t < t_ce_start). Disabled when atm_wmax <= 1.
-  atm_wmax     = pin->GetOrAddReal("problem", "atm_wmax", -1.0);
-  atm_cap_frac = pin->GetOrAddReal("problem", "atm_cap_frac", 1.0e6);
-  {
-    // Atmosphere pressure from the ISM temperature, as in the initial conditions.
-    const Real cm_to_km = 1.0e-5;
-    const Real c_cgs = units::Units::speed_of_light_cgs;
-    const Real g_cm3_to_g_km3 = 1.0/(cm_to_km*cm_to_km*cm_to_km);
-    const Real dyne_to_g_km3 = 1/SQR(c_cgs)*g_cm3_to_g_km3;
-    Real t_ism = pin->GetReal("problem", "temp_ism");
-    atm_pres = units::Units::rad_constant_cgs*pow(t_ism, 4)/3.0*dyne_to_g_km3;
+  // Initial atmosphere (densities in g/km^3 like d_ism, band in km):
+  r_factor_atm = pin->GetOrAddReal("problem", "r_factor_atm", 1.0);  // 1.0 = old behaviour
+  atm_rho_in  = pin->GetReal("problem", "atm_rho_in");
+  atm_rho_out = pin->GetReal("problem", "atm_rho_out");
+  atm_band    = pin->GetReal("problem", "atm_band");
+  if (!(r_factor_atm >= 1.0)) {
+    std::cout << "### FATAL ERROR: r_factor_atm must be >= 1 (atmosphere core must cover "
+              << "the ejecta deposition radius r0_ejecta)" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (!(atm_band > 0.0)) {
+    std::cout << "### FATAL ERROR: atm_band must be > 0"
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (!(atm_rho_in >= atm_rho_out && atm_rho_out >= d_ism_ej && d_ism_ej > 0.0)) {
+    std::cout << "### FATAL ERROR: atmosphere densities must satisfy "
+              << "atm_rho_in >= atm_rho_out >= d_ism > 0" << std::endl;
+    std::exit(EXIT_FAILURE);
   }
 
   {
@@ -335,37 +346,26 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     kNTime_ej = model.tsize();
   }
 
-  // AMR Warning: 
-  if (global_variable::my_rank == 0 && !pin->DoesBlockExist("refined_region0")) {
-    std::cout << "WARNING: "
-              << "No <refined_region0> block found: mesh starts at root level and "
-              << "RefinementCondition only derefines" << std::endl;
-  }
-
-  // After t_exp_max the mesh is (de)refined to a uniform grid at this physical level
-  amr_target_level = pin->GetOrAddInteger("problem", "amr_target_level", 0);
-
   // Set an immerse bc that recreate the ejecta.
-  user_ref_func = RefinementCondition;
   user_srcs_func = &SetUserSources;
+
+  // The beta -> c map in SetUserSources holds only for rk1/rk2/rk3
+  {
+    std::string integ = pin->GetOrAddString("time", "integrator", "rk2");
+    stage_time_ok = (integ == "rk1" || integ == "rk2" || integ == "rk3");
+    stage_ncycle = -1;
+    if (!stage_time_ok && global_variable::my_rank == 0) {
+      std::cout << "WARNING: FLRW stage time not implemented for integrator " << integ
+                << "; the metric is evaluated at pm->time" << std::endl;
+    }
+  }
 
   if (restart) return;
 
-  // Whether to use a power-law, exponential-law or constant density tail
-  Real d_ism          = pin->GetReal("problem", "d_ism");
-  Real temp_ism       = pin->GetReal("problem", "temp_ism");
-  std::string ism_dep = pin->GetOrAddString("problem", "ism_dep", "constant");
-  bool power_law      = (ism_dep.compare("power_law") == 0);
-  bool exponential    = (ism_dep.compare("exponential") == 0);
-  bool constant       = (ism_dep.compare("constant") == 0);
-
-  if (!power_law && !exponential && !constant) {
-    std::cout << "Defaulting to constant" << std::endl;
-    constant = true;
-  }
-
-  Real n_ism = pin->GetOrAddReal("problem", "n_ism", 3.0);
-  Real tau_ism = pin->GetOrAddReal("problem", "tau_ism", 1.0);
+  // Background: broken power-law atmosphere (see AtmDensity) at rest, with the
+  // radiation pressure of the ISM temperature.
+  const Real temp_ism = pin->GetReal("problem", "temp_ism");
+  const Real n_ism    = pin->GetOrAddReal("problem", "n_ism", 3.0);
 
   // capture variables for the kernel
   auto &indcs = pmy_mesh_->mb_indcs;
@@ -382,90 +382,42 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     if (pmbp->pcoord->is_dynamical_relativistic) {
       gm1 = 1.0; // DynGRMHD uses pressure, not energy.
     }
-    
-    const Real r0 = r0_ejecta;
-    const Real epsilon_tol = epsilon_tol_ej;
-    const Real mask_tol = mask_tol_ej;
-    const Real rho0_atm = atm_rho0;
-    const Real n_atm = atm_n;
+
+    // We convert from cgs to [M] = g, [L] = km, [c] = 1.
+    const Real cm_to_km = 1.0e-5;
+    const Real c_cgs = units::Units::speed_of_light_cgs;
+    const Real g_cm3_to_g_km3 = 1.0/(cm_to_km*cm_to_km*cm_to_km);
+    const Real dyne_to_g_km3 = 1/SQR(c_cgs)*g_cm3_to_g_km3;
+    const Real pres = units::Units::rad_constant_cgs*pow(temp_ism, 4)/3.0*dyne_to_g_km3;
+
+    const Real r_factor = r_factor_atm;
+    const Real r_in    = r_factor*r0_ejecta;  // one-sided transition: [r_in, r_in+atm_band]
+    const Real r_out   = r_in + atm_band;
+    const Real rho_in  = atm_rho_in;
+    const Real rho_out = atm_rho_out;
+    const Real d_ism   = d_ism_ej;
     auto& w0_ = pmbp->pmhd->w0;
 
     par_for("pgen_blast1",DevExeSpace(),0,(pmbp->nmb_thispack-1),ks,ke,js,je,is,ie,
     KOKKOS_LAMBDA(int m,int k,int j,int i) {
       Real &x1min = size.d_view(m).x1min;
       Real &x1max = size.d_view(m).x1max;
-      int nx1 = indcs.nx1;
-      Real x1l = LeftEdgeX(i-is, nx1, x1min, x1max);
-      Real x1v = CellCenterX(i-is, nx1, x1min, x1max);
-      Real x1r = LeftEdgeX(i-is+1, nx1, x1min, x1max);
+      Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
 
       Real &x2min = size.d_view(m).x2min;
       Real &x2max = size.d_view(m).x2max;
-      int nx2 = indcs.nx2;
-      Real x2l = LeftEdgeX(j-js, nx2, x2min, x2max);
-      Real x2v = CellCenterX(j-js, nx2, x2min, x2max);
-      Real x2r = LeftEdgeX(j-js+1, nx2, x2min, x2max);
+      Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
 
       Real &x3min = size.d_view(m).x3min;
       Real &x3max = size.d_view(m).x3max;
-      int nx3 = indcs.nx3;
-      Real x3l = LeftEdgeX(k-ks, nx3, x3min, x3max);
-      Real x3v = CellCenterX(k-ks, nx3, x3min, x3max);
-      Real x3r = LeftEdgeX(k-ks+1, nx3, x3min, x3max);
-
-      Real dx1 = size.d_view(m).dx1;
-      Real dx2 = size.d_view(m).dx2;
-      Real dx3 = size.d_view(m).dx3;
-      Real dl = Kokkos::min(dx1, Kokkos::min(dx2, dx3));
+      Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
 
       Real rad = sqrt(SQR(x1v) + SQR(x2v) + SQR(x3v));
 
-      Real den;
-      Real wvx;
-      Real wvy;
-      Real wvz;
-      Real w;
-      Real pres;
-
-      const Real cm_to_km = 1.0e-5;
-      const Real km_to_cm = 1/cm_to_km;
-      const Real c_cgs = units::Units::speed_of_light_cgs;
-      const Real s_to_km = c_cgs * cm_to_km;
-      const Real km_to_s = 1/s_to_km;  
-      const Real a_cgs = units::Units::rad_constant_cgs;
-
-      // We convert from cgs, and K to [M] = g, [L]= km, [c] = 1, and [T] = 1.
-      const Real mu = 1.0; // see MNRAS 535, 3711–3731 (2024)
-      const Real g_cm3_to_g_km3 = 1.0/(cm_to_km*cm_to_km*cm_to_km);
-      const Real cm_s_1 = 1/c_cgs;
-      const Real K_to_1 = units::Units::k_boltzmann_cgs*SQR(cm_s_1)/
-                              (mu*units::Units::atomic_mass_unit_cgs);
-      const Real dyne_to_g_km3 = 1/SQR(c_cgs)*g_cm3_to_g_km3;
-
-      if (rho0_atm > 0.0) {
-        den = AtmDensity(rad, r0, rho0_atm, n_atm, d_ism);
-      } else if (power_law) {
-        Real log_k1  = log(d_ism) + n_ism*log(r0);
-        Real log_rho = log_k1 - n_ism*log(rad);
-        den = exp(log_rho);
-      } else if (exponential) {
-        Real log_rho = log(d_ism) - (rad-r0)/tau_ism;
-        den = exp(log_rho);
-      } else if (constant) {
-        den = d_ism;
-      }          
-      wvx = 0.0;
-      wvy = 0.0;
-      wvz = 0.0;
-      Real temp = temp_ism; 
-      pres = a_cgs*pow(temp, 4)/3.0;
-      pres *= dyne_to_g_km3;
-      // } 
-
-      w0_(m,IDN,k,j,i) = den;
-      w0_(m,IVX,k,j,i) = wvx;
-      w0_(m,IVY,k,j,i) = wvy;
-      w0_(m,IVZ,k,j,i) = wvz;
+      w0_(m,IDN,k,j,i) = AtmDensity(rad, r_in, r_out, rho_in, rho_out, n_ism, d_ism);
+      w0_(m,IVX,k,j,i) = 0.0;
+      w0_(m,IVY,k,j,i) = 0.0;
+      w0_(m,IVZ,k,j,i) = 0.0;
       w0_(m,IEN,k,j,i) = pres/gm1;
     });
 
@@ -562,7 +514,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 namespace {
 //----------------------------------------------------------------------------------------
   void SetADMVariablesToFLRW(MeshBlockPack *pmbp) {
-    const Real t = pmbp->pmesh->time;
+    // Inside an RK stage (same cycle as the last SetUserSources call): stage time.
+    // Otherwise (init, restart, AMR after the time increment): pm->time.
+    const Real t = (pmbp->pmesh->ncycle == stage_ncycle) ? stage_time
+                                                         : pmbp->pmesh->time;
     auto &adm = pmbp->padm->adm;
     auto &size = pmbp->pmb->mb_size;
     auto &indcs = pmbp->pmesh->mb_indcs;
@@ -921,9 +876,6 @@ namespace {
             wvz = w * vr*x3v/rad;
           }
 
-          //By definition we need to incorporate only the gas enthalpy contribution h=(e+p)/rho
-          h = 1.0 + gamma/(gamma-1.0) * pres/den;
-
           // We will use the Lorentz values of br and bphi to compute the pressure.
           // Since the pressure is an scalar, and no further corrections are needed.
           Real u0_orig[5];
@@ -1093,6 +1045,17 @@ namespace {
 
 
   void SetUserSources(Mesh* pm, const Real bdt) {
+    // Stage time for SetADMVariablesToFLRW, called later in this stage. The source terms
+    // below keep using pm->time.
+    if (stage_time_ok) {
+      // bdt = beta*dt and 0.25*dt are exact power-of-2 scalings of dt, so for rk3
+      // stage 2 they agree bit for bit; a tolerance of one ulp of dt is ample.
+      const Real tol = std::numeric_limits<Real>::epsilon()*pm->dt;
+      const Real c = (fabs(bdt - 0.25*pm->dt) <= tol) ? 0.5 : 1.0;
+      stage_time = pm->time + c*pm->dt;
+      stage_ncycle = pm->ncycle;
+    }
+
     const Real t = pm->time;
     Real t_ce_end = t_ce_start;
     // Check in here, there is a grotesque bug
@@ -1106,9 +1069,6 @@ namespace {
     const bool ce_active = (t >= t_ce_start && t < t_ce_end);
 
     if (ej_active) {
-      if (atm_reset & !ce_active) {
-        ApplyAtmosphere(pm, bdt);
-      }
       SetNumericalEjecta(pm, bdt, set_eng && ce_active);
     }
 
@@ -1121,122 +1081,5 @@ namespace {
     }
 
     return;
-  }
-
-  void ApplyAtmosphere(Mesh* pm, const Real bdt) {
-    // Reset cells whose density has dropped below atm_thr times the atmosphere
-    // density to the atmosphere state at rest. Called after the RK update and the
-    // injection, before C2P. Conserved variables are written in flat space, as in
-    // SetNumericalEjecta (the metric is Minkowski while injection is active).
-    MeshBlockPack *pmbp = pm->pmb_pack;
-    if (pmbp->pmhd == nullptr) return;
-
-    auto &indcs = pmbp->pmesh->mb_indcs;
-    int is = indcs.is, js = indcs.js, ks = indcs.ks;
-    int ie = indcs.ie, je = indcs.je, ke = indcs.ke;
-    int nmb = pmbp->nmb_thispack;
-    auto &size = pmbp->pmb->mb_size;
-
-    EOS_Data &eos = pmbp->pmhd->peos->eos_data;
-    const Real gamma = eos.gamma;
-    DvceArray5D<Real> &u0 = pmbp->pmhd->u0;
-    DvceArray5D<Real> &w0 = pmbp->pmhd->w0;
-
-    const Real r0 = r0_ejecta;
-    const Real epsilon_tol = epsilon_tol_ej;
-    const Real mask_tol = mask_tol_ej;
-    const Real rho0 = atm_rho0;
-    const Real n = atm_n;
-    const Real thr = atm_thr;
-    const Real pres = atm_pres;
-    const Real d_ism = d_ism_ej;
-    const bool cap_on = (atm_wmax > 1.0) && (pm->time < t_ce_start);
-    const Real wmax = atm_wmax;
-    const Real cap_frac = atm_cap_frac;
-
-    par_for("atmosphere", DevExeSpace(), 0, nmb-1, ks, ke, js, je, is, ie,
-    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
-      Real &x1min = size.d_view(m).x1min;
-      Real &x1max = size.d_view(m).x1max;
-      Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
-
-      Real &x2min = size.d_view(m).x2min;
-      Real &x2max = size.d_view(m).x2max;
-      Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
-
-      Real &x3min = size.d_view(m).x3min;
-      Real &x3max = size.d_view(m).x3max;
-      Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
-
-      Real dx1 = size.d_view(m).dx1;
-      Real dx2 = size.d_view(m).dx2;
-      Real dx3 = size.d_view(m).dx3;
-      Real dl = Kokkos::min(dx1, Kokkos::min(dx2, dx3));
-
-      Real rad = sqrt(SQR(x1v) + SQR(x2v) + SQR(x3v));
-
-      // Leave the injection band to the injection routines.
-      if (TransitionEpsilon(epsilon_tol*dl, r0, rad) > mask_tol) return;
-
-      Real den = AtmDensity(rad, r0, rho0, n, d_ism);
-      // Test the rest-mass density rho = D/W rather than D = rho*W, so fast tenuous
-      // gas cannot pass the threshold. W is taken from the primitives of the previous
-      // stage (w0 stores u^i = W*v^i), since u0 has already been updated.
-      Real w = sqrt(1.0 + SQR(w0(m,IVX,k,j,i)) + SQR(w0(m,IVY,k,j,i))
-                           + SQR(w0(m,IVZ,k,j,i)));
-      // Negated comparison so NaN densities are also reset.
-      if (u0(m,IDN,k,j,i)/w >= thr*den) {
-        // Cap W in tenuous cells near the atmosphere (the leading tail of the ejecta).
-        // Keep D and the direction of u^i, rescale |u| so W = wmax, and take the
-        // pressure from the previous-stage primitives (w0(IEN) is p in DynGRMHD).
-        if (!cap_on || w <= wmax || u0(m,IDN,k,j,i)/w >= cap_frac*den) return;
-
-        Real fac = sqrt((SQR(wmax) - 1.0)/(SQR(w) - 1.0));
-        Real ux = fac*w0(m,IVX,k,j,i);
-        Real uy = fac*w0(m,IVY,k,j,i);
-        Real uz = fac*w0(m,IVZ,k,j,i);
-        Real d = u0(m,IDN,k,j,i);
-        Real rho = d/wmax;
-        Real p = fmax(w0(m,IEN,k,j,i), pres);
-        Real h = 1.0 + gamma/(gamma - 1.0) * p/rho;
-
-        u0(m,IM1,k,j,i) = rho*h*wmax*ux;
-        u0(m,IM2,k,j,i) = rho*h*wmax*uy;
-        u0(m,IM3,k,j,i) = rho*h*wmax*uz;
-        u0(m,IEN,k,j,i) = rho*h*wmax*wmax - p - d;
-        return;
-      }
-
-      u0(m,IDN,k,j,i) = den;
-      u0(m,IM1,k,j,i) = 0.0;
-      u0(m,IM2,k,j,i) = 0.0;
-      u0(m,IM3,k,j,i) = 0.0;
-      u0(m,IEN,k,j,i) = pres/(gamma - 1.0);
-    });
-  }
-
-  void RefinementCondition(MeshBlockPack* pmbp) {
-    Real t = pmbp->pmesh->time;
-    const Real t0 = t_exp_max;
-
-    if (t < t0) return;
-
-    auto &refine_flag = pmbp->pmesh->pmr->refine_flag;
-    auto &mblev = pmbp->pmb->mb_lev;
-    int nmb = pmbp->nmb_thispack;
-    int mbs = pmbp->pmesh->gids_eachrank[global_variable::my_rank];
-    const int target_level = pmbp->pmesh->root_level + amr_target_level;  // logical
-
-    par_for("UniformToTarget", DevExeSpace(), 0, (nmb-1),
-    KOKKOS_LAMBDA(const int m) {
-      if (mblev.d_view(m) > target_level) {
-        refine_flag.d_view(m + mbs) = -1;
-      } else if (mblev.d_view(m) < target_level) {
-        refine_flag.d_view(m + mbs) = 1;
-      }
-    });
-
-    refine_flag.template modify<DevExeSpace>();
-    refine_flag.template sync<HostMemSpace>();
   }
 }

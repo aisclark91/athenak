@@ -212,5 +212,12 @@ if (NOT ${PROBLEM} STREQUAL "built_in_pgens")
   )
 endif()
 
+if (DEFINED ATHENA_GRF_LARGE_FILES)
+  message(STATUS "large-GRF (256 reg) files: ${ATHENA_GRF_LARGE_FILES}")
+  set_source_files_properties(${ATHENA_GRF_LARGE_FILES}
+      PROPERTIES COMPILE_OPTIONS
+      "-Xsycl-target-backend=spir64_gen;-options -ze-opt-large-register-file")
+endif()
+
 # enable include of header files with /src/ as root of path
 target_include_directories(athena PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
